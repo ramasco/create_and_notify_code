@@ -25,8 +25,11 @@ BUCKET = "leap-downloads"
 REGION = os.environ.get("S3_REGION")  # not set: the client simulates the download
 DB = "downloads.db"
 SUPER_USERS = {"ramas"}  # exact names, case-sensitive
-DOWNLOAD_TTL = 3600  # 1 hour
+MAX_UPLOAD_SECONDS = 2 * 3600  # 2 hours, including the file creation
+# counted from creation: keeps a file at least 1 hour after the longest upload
+DOWNLOAD_TTL = MAX_UPLOAD_SECONDS + 3600
 MB = 1024 * 1024  # bytes
+MAX_FILE_SIZE = 50 * 1024 * MB  # 50 GB
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 ReportName = Annotated[
@@ -286,6 +289,12 @@ def check_cancelled(download_id: str) -> None:
         raise DownloadCancelled
 
 
+def check_deadline(deadline: float) -> None:
+    """Raise TimeoutError if the time.monotonic() deadline has been reached."""
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"Upload took more than {MAX_UPLOAD_SECONDS} seconds")
+
+
 def generate_report(report_name: str, report_date: str | None) -> bytes:
     """Return a report as xlsx bytes.
 
@@ -304,7 +313,10 @@ def generate_report(report_name: str, report_date: str | None) -> bytes:
 
 
 def build_file(
-    download_id: str, report_names: list[str], report_date: str | None
+    download_id: str,
+    report_names: list[str],
+    report_date: str | None,
+    deadline: float,
 ) -> tuple[str, bytes]:
     """Build one xlsx, or a zip of xlsx files if there are several reports.
 
@@ -312,6 +324,7 @@ def build_file(
         download_id: ID of the download, used to check for cancellation.
         report_names: Names of the reports to include.
         report_date: Report date as YYYY-MM-DD, or None if not specified.
+        deadline: time.monotonic() value after which the upload fails.
 
     Returns:
         The file name and its content.
@@ -321,6 +334,7 @@ def build_file(
     files = {}
     for number, report_name in enumerate(report_names, start=1):
         check_cancelled(download_id)
+        check_deadline(deadline)
         # repeated reports need different file names in the zip
         suffix = f"_{number}" if report_names.count(report_name) > 1 else ""
         files[f"{prefix}{report_name}{suffix}.xlsx"] = generate_report(report_name, report_date)
@@ -338,9 +352,10 @@ def build_file(
 def upload_file(
     download_id: str, report_names: list[str], report_date: str | None = None
 ) -> None:
-    """Build the file, simulate a 100-second upload and store the outcome.
+    """Build the file, simulate a 10-second upload and store the outcome.
 
-    Checks for cancellation every second and never overwrites it. FastAPI
+    Checks for cancellation every second and never overwrites it. Fails after
+    MAX_UPLOAD_SECONDS or if the file is larger than MAX_FILE_SIZE. FastAPI
     runs this function in a separate thread, so it doesn't block the server.
 
     Args:
@@ -348,13 +363,19 @@ def upload_file(
         report_names: Names of the reports to include.
         report_date: Report date as YYYY-MM-DD, or None if not specified.
     """
+    deadline = time.monotonic() + MAX_UPLOAD_SECONDS
     try:
-        file_name, content = build_file(download_id, report_names, report_date)
+        file_name, content = build_file(
+            download_id, report_names, report_date, deadline
+        )
+        if len(content) > MAX_FILE_SIZE:
+            raise ValueError(f"{file_name} is larger than {MAX_FILE_SIZE} bytes")
         key = f"exports/{download_id}/{file_name}"
         print(f"upload {file_name} ({len(content)} bytes)", flush=True)
         steps = 10  # seconds
         for step in range(steps):  # simulates the upload of content to BUCKET/key
             check_cancelled(download_id)
+            check_deadline(deadline)
             time.sleep(1)
             store.set_progress(download_id, (step + 1) * 100 // steps)
         # raise RuntimeError("test")  # uncomment to test the error
